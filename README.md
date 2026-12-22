@@ -39,6 +39,7 @@ JetBrains AI Assistant is a full AI suite. If all you want is a commit message a
 | No telemetry | No analytics, crash reporting or usage tracking in the code |
 | Keys never touch disk | API keys live in the IDE password store (PasswordSafe), never in config files |
 | Sends only what the action needs | Commit: checked diff + file list + branch + recent commit subjects. Chat: the files and selections you added |
+| Chats stay on your computer | Saved as plain text in the IDE config folder (`local-ai-toolset/chats`), never in the project folder. Questions, answers and explained commits are saved; attached files only as path and lines. Deleting a chat deletes its file |
 | Auditable | MIT-licensed, all source in `src/main/kotlin` |
 
 ```mermaid
@@ -61,6 +62,7 @@ sequenceDiagram
 | Add to AI Chat | Right-click in the Project view or on an editor tab | Nothing until you send |
 | Ask AI about selection | Right-click selected code | Nothing: it pre-fills the chat, you press send |
 | Explain commit | Right-click a commit in the Git log | That commit's message + diff |
+| Several chats | **+** new chat · clock icon: switch, search, delete · ⋮: rename, delete, delete all | Nothing |
 
 ## Quick start
 
@@ -117,7 +119,9 @@ Unknown keys are ignored.
 
 - Commit messages support Git only.
 - A partial commit (some lines unchecked) sends the diff of the whole file.
-- Chat history lives in memory only and is lost when the IDE restarts.
+- Chats belong to the project's folder path: if you move or rename the folder, it starts with an empty list.
+- A major IDE upgrade copies the config folder, so the old version's folder can still hold chats you delete later.
+- Unsent text and the model's reasoning are not saved.
 
 ## Build
 

@@ -14,7 +14,6 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.vcs.log.VcsLogDataKeys
 import kotlinx.coroutines.Dispatchers
@@ -37,14 +36,9 @@ class ExplainCommitAction : DumbAwareAction() {
         val short = hash.take(10)
         val root = c.root.toNioPath()
         val svc = project.service<ChatService>()
-        if (svc.isRunning && Messages.showYesNoDialog(
-                project, "The AI Chat is still answering. Stop it and explain commit $short?", "Explain Commit",
-                "Stop and Explain", "Cancel", Messages.getQuestionIcon(),
-            ) != Messages.YES
-        ) return
         ToolWindowManager.getInstance(project).getToolWindow("AI Chat")?.activate(null)
         AiScope.get(project).cs.launch(Dispatchers.EDT) {
-            svc.stopAndWait()
+            svc.newChat() // its own chat: an answer running in another one goes on
             // The commit is read inside the run: the chat shows "Reading commit…" at once, and a git error lands there with Retry.
             svc.send(
                 "Explain commit $short", FeatureId.EXPLAIN_COMMIT,

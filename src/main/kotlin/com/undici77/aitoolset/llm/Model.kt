@@ -18,8 +18,11 @@ enum class ProviderType(val key: String) {
 
 enum class Role { SYSTEM, USER, ASSISTANT }
 
-/** [apiContent], when set, is what is sent to the API instead of [content] (which is what the UI shows). */
-data class ChatMessage(val role: Role, val content: String, val apiContent: String? = null)
+/**
+ * [apiContent], when set, is what is sent to the API instead of [content] (which is what the UI shows).
+ * [model] is the model that wrote an ASSISTANT message, for display only.
+ */
+data class ChatMessage(val role: Role, val content: String, val apiContent: String? = null, val model: String? = null)
 
 data class ChatRequest(
     val model: String,

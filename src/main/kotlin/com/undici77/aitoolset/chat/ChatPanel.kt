@@ -6,7 +6,6 @@ import com.undici77.aitoolset.config.FeatureResolver
 import com.undici77.aitoolset.config.ProjectOverrides
 import com.undici77.aitoolset.core.AiScope
 import com.undici77.aitoolset.llm.ChatMessage
-import com.undici77.aitoolset.llm.Role
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
@@ -19,6 +18,7 @@ import com.intellij.openapi.ui.SimpleToolWindowPanel
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.RoundedLineBorder
 import com.intellij.ui.components.ActionLink
@@ -41,10 +41,10 @@ import java.io.File
 import javax.swing.AbstractAction
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
-import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.KeyStroke
 import javax.swing.TransferHandler
+import javax.swing.event.DocumentEvent
 
 private data class ModelChoice(val providerId: String, val providerName: String, val model: String) {
     override fun toString() = "$providerName · $model"
@@ -54,23 +54,37 @@ class ChatPanel(private val project: Project, parent: Disposable) :
     SimpleToolWindowPanel(true, true), ChatService.Listener, Disposable {
 
     private val svc = project.service<ChatService>()
-    private val messages = JPanel(VerticalLayout(JBUI.scale(14))).apply { border = JBUI.Borders.empty(8) }
-    private val scroll = JBScrollPane(WidthTrackingPanel().apply { add(messages, BorderLayout.NORTH) })
-    private val hint = JBLabel("<html><center>Ask anything. Add files with right-click → Add to AI Chat, or drag them here.</center></html>", javax.swing.SwingConstants.CENTER)
-        .apply { foreground = JBColor.GRAY; border = JBUI.Borders.empty(24) }
+    /** Views of the chats opened so far, by chat id. */
+    private val views = HashMap<String, ConversationView>()
+    /** The chat on screen. */
+    private var shown = svc.active
+    private val center = JPanel(BorderLayout())
     private val chips = JPanel(WrapLayout(FlowLayout.LEFT, 4, 2))
     private val tokens = JBLabel("").apply { foreground = JBColor.GRAY }
     private val input = JBTextArea(3, 20).apply { lineWrap = true; wrapStyleWord = true }
     private val modelBox = ComboBox<ModelChoice>()
     private val sendBtn = JButton("Send")
 
-    /** Assistant bubble of the active run, and that run's id. */
-    private var runView: MessageView? = null
-    private var runId = 0L
-    private var lastUserView: MessageView? = null
-    /** While a run is active: applies buffered deltas and refreshes the status once per frame (~20 fps). */
-    private val ticker = javax.swing.Timer(FRAME_MS) { frame() }
     private var ignoreModelEvents = false
+
+    /** Files dropped on the chat are attached to it. */
+    private val dropHandler: TransferHandler = object : TransferHandler() {
+        override fun canImport(support: TransferSupport) = support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)
+
+        @Suppress("UNCHECKED_CAST")
+        override fun importData(support: TransferSupport): Boolean {
+            if (!canImport(support)) return false
+            val files = runCatching { support.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<File> }.getOrNull() ?: return false
+            val out = mutableListOf<ContextItem>()
+            for (f in files) {
+                val vf = LocalFileSystem.getInstance().findFileByIoFile(f) ?: continue
+                if (vf.isDirectory) vf.children.filter { !it.isDirectory && !it.fileType.isBinary }.take(20).forEach { out += ContextItem(it) }
+                else if (!vf.fileType.isBinary) out += ContextItem(vf)
+            }
+            svc.addContext(out)
+            return out.isNotEmpty()
+        }
+    }
 
     init {
         val inputScroll = JBScrollPane(input).apply { preferredSize = java.awt.Dimension(0, JBUI.scale(70)) }
@@ -79,25 +93,27 @@ class ChatPanel(private val project: Project, parent: Disposable) :
             border = JBUI.Borders.empty(6)
             add(chips); add(inputScroll); add(controls)
         }
-        val center = JPanel(BorderLayout()).apply { add(scroll, BorderLayout.CENTER); add(bottom, BorderLayout.SOUTH) }
+        center.add(bottom, BorderLayout.SOUTH)
         setContent(center)
-        scroll.border = JBUI.Borders.empty()
-        scroll.horizontalScrollBarPolicy = javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        transferHandler = dropHandler
+        input.transferHandler = dropHandler
+        chips.transferHandler = dropHandler
 
-        showHint()
         rebuildChips()
         rebuildModels()
-        sendBtn.addActionListener { if (svc.isRunning) svc.stop() else send() }
+        sendBtn.addActionListener { if (svc.active.isRunning) svc.stop() else send() }
         modelBox.addActionListener {
             if (ignoreModelEvents) return@addActionListener
-            (modelBox.selectedItem as? ModelChoice)?.let { svc.modelOverride = it.providerId to it.model }
+            (modelBox.selectedItem as? ModelChoice)?.let { svc.setModel(it.providerId, it.model) }
         }
         bindKeys()
-        installDropHandler()
+        // Kept up to date while typing, so the text is still there when the user comes back to the chat.
+        input.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) { shown.draft = input.text }
+        })
         svc.addListener(this, this)
         Disposer_register(parent, this)
-        // Replay history in case the panel was recreated.
-        svc.history.forEach { replay(it) }
+        showActive()
     }
 
     private fun Disposer_register(parent: Disposable, child: Disposable) =
@@ -109,13 +125,13 @@ class ChatPanel(private val project: Project, parent: Disposable) :
         applyEnterMode() // the option may have been changed from another project's chat
     }
 
-    override fun dispose() { ticker.stop() }
+    override fun dispose() { views.values.forEach { it.dispose() } }
 
     // ---- input ----
 
     private fun send() {
         val t = input.text.trim()
-        if (t.isEmpty() || svc.isRunning) return
+        if (t.isEmpty() || svc.active.isRunning) return
         input.text = ""
         svc.send(t)
         input.requestFocusInWindow()
@@ -127,7 +143,7 @@ class ChatPanel(private val project: Project, parent: Disposable) :
         am.put("ai-send", sendAction)
         im.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.CTRL_DOWN_MASK), "ai-send")
         im.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.META_DOWN_MASK), "ai-send")
-        am.put("ai-stop", object : AbstractAction() { override fun actionPerformed(e: ActionEvent?) { if (svc.isRunning) svc.stop() } })
+        am.put("ai-stop", object : AbstractAction() { override fun actionPerformed(e: ActionEvent?) { if (svc.active.isRunning) svc.stop() } })
         im.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "ai-stop")
         am.put("ai-new-line", object : AbstractAction() { override fun actionPerformed(e: ActionEvent?) = input.replaceSelection("\n") })
         applyEnterMode()
@@ -171,12 +187,12 @@ class ChatPanel(private val project: Project, parent: Disposable) :
         ignoreModelEvents = true
         try {
             modelBox.model = DefaultComboBoxModel(choices.toTypedArray())
-            val ov = svc.modelOverride
+            val ov = svc.active.modelOverride
             val selected = if (ov != null) choices.firstOrNull { it.providerId == ov.first && it.model == ov.second } else null
             val pick = selected ?: resolved?.let { r -> choices.firstOrNull { it.providerId == r.provider.id && it.model == r.model } }
             if (pick != null) modelBox.selectedItem = pick
         } finally { ignoreModelEvents = false }
-        modelBox.isEnabled = choices.isNotEmpty() && !svc.isRunning
+        modelBox.isEnabled = choices.isNotEmpty() && !svc.active.isRunning
         if (choices.isEmpty()) modelBox.toolTipText = "No provider configured. Open Settings → Tools → Local AI Toolset."
     }
 
@@ -184,7 +200,7 @@ class ChatPanel(private val project: Project, parent: Disposable) :
 
     private fun rebuildChips() {
         chips.removeAll()
-        for (item in svc.context) {
+        for (item in svc.active.context) {
             val chip = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
                 border = javax.swing.BorderFactory.createCompoundBorder(RoundedLineBorder(JBColor.border(), 10), JBUI.Borders.empty(1, 4))
                 add(JBLabel(item.label, item.file.fileType.icon, javax.swing.SwingConstants.LEFT))
@@ -204,7 +220,8 @@ class ChatPanel(private val project: Project, parent: Disposable) :
     }
 
     private fun updateTokens() {
-        val items = svc.context.toList()
+        val s = svc.active
+        val items = s.context.toList()
         if (items.isEmpty()) { tokens.text = ""; return }
         AiScope.get(project).cs.launch(Dispatchers.Default) {
             val chars = readAction {
@@ -215,142 +232,62 @@ class ChatPanel(private val project: Project, parent: Disposable) :
                     }
                 }
             }
-            withContext(Dispatchers.EDT) { tokens.text = "~${chars / 4} tokens" }
+            withContext(Dispatchers.EDT) { if (svc.active === s && s.context == items) tokens.text = "~${chars / 4} tokens" }
         }
-    }
-
-    // ---- drag & drop ----
-
-    private fun installDropHandler() {
-        transferHandler = object : TransferHandler() {
-            override fun canImport(support: TransferSupport) = support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)
-
-            @Suppress("UNCHECKED_CAST")
-            override fun importData(support: TransferSupport): Boolean {
-                if (!canImport(support)) return false
-                val files = runCatching { support.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<File> }.getOrNull() ?: return false
-                val out = mutableListOf<ContextItem>()
-                for (f in files) {
-                    val vf = LocalFileSystem.getInstance().findFileByIoFile(f) ?: continue
-                    if (vf.isDirectory) vf.children.filter { !it.isDirectory && !it.fileType.isBinary }.take(20).forEach { out += ContextItem(it) }
-                    else if (!vf.fileType.isBinary) out += ContextItem(vf)
-                }
-                svc.addContext(out)
-                return out.isNotEmpty()
-            }
-        }
-        for (c in listOf<JComponent>(messages, input, scroll, chips)) c.transferHandler = transferHandler
     }
 
     // ---- listener ----
 
-    private fun showHint() { messages.removeAll(); messages.add(hint); messages.revalidate(); messages.repaint() }
-
-    private fun isAtBottom(): Boolean {
-        val sb = scroll.verticalScrollBar
-        return sb.value + sb.visibleAmount >= sb.maximum - JBUI.scale(24)
+    private fun view(s: ChatSession) = views.getOrPut(s.id) {
+        ConversationView(project, svc, s, { if (svc.active === s) (modelBox.selectedItem as? ModelChoice)?.model else s.modelOverride?.second }, dropHandler)
     }
 
-    /** Lays out now and scrolls in the same pass, so the content never shows a frame at the old position. */
-    private fun scrollToBottomIf(stick: Boolean) {
-        if (!stick) return
-        scroll.validate()
-        scroll.verticalScrollBar.value = scroll.verticalScrollBar.maximum
-    }
-
-    private fun addView(v: MessageView) {
-        val stick = isAtBottom() || v.isUser
-        if (hint.parent === messages) messages.remove(hint)
-        messages.add(v); messages.revalidate(); messages.repaint()
-        scrollToBottomIf(stick)
-    }
-
-    private fun replay(m: ChatMessage) {
-        val v = MessageView(project, m.role == Role.USER)
-        if (m.role == Role.USER) v.setPlain(m.content) else v.render(m.content)
-        addView(v)
+    /** Puts the open chat on screen: messages, unsent text, files and model. */
+    private fun showActive() {
+        views[shown.id]?.hidden()
+        shown = svc.active
+        input.text = shown.draft
+        input.caretPosition = input.document.length
+        rebuildChips()
+        rebuildModels()
+        val v = view(shown)
+        (center.layout as BorderLayout).getLayoutComponent(BorderLayout.CENTER)?.let(center::remove)
+        center.add(v.component, BorderLayout.CENTER)
+        center.revalidate(); center.repaint()
+        v.shown()
+        runningChanged()
     }
 
     override fun contextChanged() = rebuildChips()
 
-    override fun cleared() {
-        runView = null; runId = 0; lastUserView = null
-        ticker.stop()
-        showHint()
+    override fun activeChanged() {
+        val focus = input.isFocusOwner
+        showActive()
+        if (focus) input.requestFocusInWindow()
     }
 
-    override fun messageAdded(m: ChatMessage) {
-        if (m.role != Role.USER) return
-        val v = MessageView(project, true).also { it.setPlain(m.content) }
-        lastUserView = v
-        addView(v)
+    /** Forgets the views of deleted chats. */
+    override fun sessionsChanged() {
+        val ids = svc.sessions.mapTo(HashSet()) { it.id }
+        views.entries.removeIf { (id, v) -> (id !in ids).also { gone -> if (gone) v.dispose() } }
     }
 
-    override fun runStarted(runId: Long, phase: RunPhase) {
-        this.runId = runId
-        val v = MessageView(project, false)
-        // Best guess until the run reports the model it actually uses (features may use another one).
-        (modelBox.selectedItem as? ModelChoice)?.let { v.setModel(it.model) }
-        runView = v
-        v.startRun(phase)
-        addView(v)
-        ticker.start()
-    }
-
-    private fun activeView(id: Long): MessageView? = if (id == runId) runView else null
-
-    override fun contextSent(runId: Long, summary: ContextSummary) {
-        if (runId == this.runId) lastUserView?.addNote(summary.text, summary.tooltip)
-    }
-
-    override fun runPhase(runId: Long, phase: RunPhase) { activeView(runId)?.setPhase(phase) }
-
-    override fun reasoningDelta(runId: Long, text: String) { activeView(runId)?.appendReasoning(text) }
-
-    override fun textDelta(runId: Long, text: String) { activeView(runId)?.appendStreaming(text) }
-
-    private fun frame() {
-        val v = runView ?: return
-        val stick = isAtBottom()
-        v.tick()
-        if (v.flush()) scrollToBottomIf(stick)
-    }
-
-    override fun runEnded(runId: Long, outcome: RunOutcome) {
-        val v = activeView(runId) ?: return
-        val user = lastUserView
-        val stick = isAtBottom()
-        ticker.stop()
-        runView = null
-        v.endRun(
-            outcome,
-            onRetry = { retry(user, v) },
-            onContinue = { if (!svc.isRunning) svc.continueAnswer() },
-            onSettings = {
-                com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                    .showSettingsDialog(project, com.undici77.aitoolset.config.ui.AiToolsetConfigurable::class.java)
-            },
-        )
-        scrollToBottomIf(stick)
-    }
-
-    /** Replaces the failed exchange (question + error bubble) with a new attempt. Only for the latest exchange. */
-    private fun retry(user: MessageView?, failed: MessageView) {
-        if (svc.isRunning) return
-        val n = messages.componentCount
-        if (n == 0 || messages.getComponent(n - 1) !== failed) return
-        messages.remove(failed)
-        user?.let { messages.remove(it) }
-        messages.revalidate(); messages.repaint()
-        svc.retryLast()
-    }
+    // A chat without a view yet reads its history and its running answer when the view is created.
+    override fun messageAdded(s: ChatSession, m: ChatMessage) { views[s.id]?.messageAdded(m) }
+    override fun runStarted(s: ChatSession, runId: Long, phase: RunPhase) { views[s.id]?.runStarted(runId, phase) }
+    override fun contextSent(s: ChatSession, runId: Long, summary: ContextSummary) { views[s.id]?.contextSent(runId, summary) }
+    override fun runPhase(s: ChatSession, runId: Long, phase: RunPhase) { views[s.id]?.runPhase(runId, phase) }
+    override fun reasoningDelta(s: ChatSession, runId: Long, text: String) { views[s.id]?.reasoningDelta(runId, text) }
+    override fun textDelta(s: ChatSession, runId: Long, text: String) { views[s.id]?.textDelta(runId, text) }
+    override fun runEnded(s: ChatSession, runId: Long, outcome: RunOutcome) { views[s.id]?.runEnded(runId, outcome) }
 
     override fun runningChanged() {
-        sendBtn.text = if (svc.isRunning) "Stop" else "Send"
-        sendBtn.icon = if (svc.isRunning) AllIcons.Actions.Suspend else null
-        sendBtn.toolTipText = if (svc.isRunning) "Stop generating (Esc)" else "Send ($sendKeyHint)"
+        val running = svc.active.isRunning
+        sendBtn.text = if (running) "Stop" else "Send"
+        sendBtn.icon = if (running) AllIcons.Actions.Suspend else null
+        sendBtn.toolTipText = if (running) "Stop generating (Esc)" else "Send ($sendKeyHint)"
         // The model is chosen per run: switching it mid-answer would not apply and only confuse.
-        modelBox.isEnabled = !svc.isRunning && modelBox.itemCount > 0
+        modelBox.isEnabled = !running && modelBox.itemCount > 0
     }
 
     override fun prefill(text: String) {
@@ -359,15 +296,3 @@ class ChatPanel(private val project: Project, parent: Disposable) :
         input.requestFocusInWindow()
     }
 }
-
-/** Scroll view that always matches the viewport width, so text wraps instead of being clipped on resize. */
-private class WidthTrackingPanel : JPanel(BorderLayout()), javax.swing.Scrollable {
-    override fun getPreferredScrollableViewportSize(): java.awt.Dimension = preferredSize
-    override fun getScrollableUnitIncrement(r: java.awt.Rectangle, orientation: Int, direction: Int) = JBUI.scale(16)
-    override fun getScrollableBlockIncrement(r: java.awt.Rectangle, orientation: Int, direction: Int) =
-        if (orientation == javax.swing.SwingConstants.VERTICAL) r.height else r.width
-    override fun getScrollableTracksViewportWidth() = true
-    override fun getScrollableTracksViewportHeight() = false
-}
-
-private const val FRAME_MS = 50

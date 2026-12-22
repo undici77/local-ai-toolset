@@ -1,14 +1,19 @@
 package com.undici77.aitoolset.llm
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
-import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import kotlin.coroutines.coroutineContext
 
 /** One SSE event: `event:` name (nullable) and the joined `data:` payload. */
 data class SseEvent(val event: String?, val data: String)
@@ -60,26 +65,39 @@ suspend fun HttpClient.streamSse(request: HttpRequest, onOpen: suspend () -> Uni
         }
         throw httpError(code, body)
     }
-    val handle = coroutineContext.job.invokeOnCompletion { stream.close() }
     try {
-        onOpen()
-        withContext(Dispatchers.IO) {
-            val parser = SseParser()
-            val it = stream.iterator()
-            while (it.hasNext()) {
-                val line = it.next()
-                ensureActive()
-                if (line.startsWith("{")) { // NDJSON without the `data:` prefix
-                    if (!onEvent(SseEvent(null, line))) return@withContext
-                    continue
-                }
-                val ev = parser.feed(line)
-                if (ev != null && !onEvent(ev)) return@withContext
-            }
-            parser.flush()?.let { onEvent(it) }
+        coroutineScope {
+            // Reading a line blocks and ignores cancellation: closing the stream ends it at once, and tells the server to stop.
+            val closer = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { stream.close() } }
+            try {
+                onOpen()
+                withContext(Dispatchers.IO) { readEvents(stream.iterator(), onEvent) }
+            } catch (e: IOException) {
+                ensureActive() // closed by a cancellation: report that, not a read error
+                throw e
+            } finally { closer.cancel() }
         }
-    } finally {
-        handle.dispose()
-        stream.close()
+    } finally { stream.close() }
+}
+
+private suspend fun readEvents(lines: Iterator<String>, onEvent: suspend (SseEvent) -> Boolean) {
+    val parser = SseParser()
+    while (true) {
+        val line = try {
+            if (!lines.hasNext()) break
+            lines.next()
+        } catch (e: UncheckedIOException) {
+            currentCoroutineContext().ensureActive()
+            throw e.cause ?: e
+        }
+        currentCoroutineContext().ensureActive()
+        if (line.startsWith("{")) { // NDJSON without the `data:` prefix
+            if (!onEvent(SseEvent(null, line))) return
+            continue
+        }
+        val ev = parser.feed(line)
+        if (ev != null && !onEvent(ev)) return
     }
+    currentCoroutineContext().ensureActive()
+    parser.flush()?.let { onEvent(it) }
 }

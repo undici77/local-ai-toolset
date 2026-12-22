@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- Chat: several chats per project. **New Chat** keeps the previous one; the new **Chats** button in the title bar opens a searchable list to switch between them. Each chat has its own messages, attached files, model and unsent text, and answers go on in the background when you switch.
+- Chat: delete a chat from the list (trash icon or Delete key) or with **Delete Chat…** / **Delete All Chats…** in the options (⋮) menu, always after a confirmation. **Rename Chat…** is there too.
+- Chat: chats are saved on your computer, separately for each project, and are back after an IDE restart. They are never stored in the project folder.
+
+### Changed
+
+- Explain Commit opens a new chat, so it no longer asks to stop the answer in progress.
+
+### Fixed
+
+- Chat and commit message: **Stop** works at once, also while the server is silent (loading the model, reading the prompt); before, it waited for the next piece of text. The connection is closed, so the server can stop too.
+- Chat: asking the same text twice could update the older message in the conversation.
+
 ## [1.0.1] - 2026-12-22
 
 ### Fixed

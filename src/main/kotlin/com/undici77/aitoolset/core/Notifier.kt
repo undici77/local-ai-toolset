@@ -49,4 +49,10 @@ object Notifier {
             })
             .notify(project)
     }
+
+    fun warning(project: Project, title: String, message: String) {
+        NotificationGroupManager.getInstance().getNotificationGroup("AI Toolset")
+            .createNotification(title, message, NotificationType.WARNING)
+            .notify(project)
+    }
 }

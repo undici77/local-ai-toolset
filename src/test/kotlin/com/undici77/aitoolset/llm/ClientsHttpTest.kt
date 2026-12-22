@@ -2,6 +2,8 @@ package com.undici77.aitoolset.llm
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -186,5 +188,40 @@ class ClientsHttpTest {
         val client = LlmClients.create(Endpoint(ProviderType.OPENAI_COMPAT, "$base/v1", null))
         collect(client, ChatRequest("m", null, listOf(ChatMessage(Role.USER, "short", "FULL"))))
         assertTrue(lastBody, lastBody.contains("FULL") && !lastBody.contains("short"))
+    }
+
+    /** A server that is silent (loading the model, reading the prompt) must not delay Stop, and must see the connection close. */
+    @Test fun cancelStopsAtOnceWhileTheServerIsSilent() {
+        val released = java.util.concurrent.CountDownLatch(1)
+        val connectionClosed = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
+        val silent = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            executor = pool
+            createContext("/v1/chat/completions") { ex ->
+                ex.requestBody.readAllBytes()
+                ex.sendResponseHeaders(200, 0)
+                ex.responseBody.flush()
+                released.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                try { repeat(200) { ex.responseBody.write(": ping\n".toByteArray()); ex.responseBody.flush(); Thread.sleep(10) } }
+                catch (_: java.io.IOException) { connectionClosed.countDown() }
+                ex.close()
+            }
+            start()
+        }
+        try {
+            val client = LlmClients.create(Endpoint(ProviderType.OPENAI_COMPAT, "http://127.0.0.1:${silent.address.port}/v1", null))
+            runBlocking {
+                val connected = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val job = launch(kotlinx.coroutines.Dispatchers.Default) {
+                    client.streamEvents(ChatRequest("m", null, listOf(ChatMessage(Role.USER, "hi")))) { if (it == StreamEvent.Connected) connected.complete(Unit) }
+                }
+                connected.await()
+                kotlinx.coroutines.delay(200) // now blocked reading
+                kotlinx.coroutines.withTimeout(2000) { job.cancelAndJoin() }
+                assertTrue(job.isCancelled)
+            }
+            released.countDown()
+            assertTrue(connectionClosed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally { released.countDown(); silent.stop(0); pool.shutdownNow() }
     }
 }
