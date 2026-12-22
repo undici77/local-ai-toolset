@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-22
+
+### Fixed
+
+- No longer depends on deprecated, experimental or scheduled-for-removal tool window API (Plugin Verifier warnings on 2026.2+), so future IDE versions keep loading the chat tool window.
+
 ## [1.0.0] - 2026-11-12
 
 ### Added
@@ -70,5 +76,6 @@
 
 - Kotlin 2.2.21, IntelliJ Platform Gradle Plugin 2.20.0, Gradle 9.9.0, JDK 21, target CLion 2025.3 (since-build 253).
 
-[Unreleased]: https://github.com/undici77/local-ai-toolset/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/undici77/local-ai-toolset/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/undici77/local-ai-toolset/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/undici77/local-ai-toolset/releases/tag/v1.0.0

@@ -18,6 +18,10 @@ kotlin {
         // compile against that API so no newer stdlib call can fail at runtime.
         apiVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2
         languageVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2
+        // Without this, Kotlin adds forwarding overrides for every interface default method
+        // (e.g. ToolWindowFactory.isApplicable), which the Plugin Verifier reports as our own
+        // deprecated / experimental / scheduled-for-removal API usages.
+        jvmDefault = org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode.NO_COMPATIBILITY
     }
 }
 
