@@ -26,6 +26,13 @@ jobs:
         run: test "v$(grep ^pluginVersion= gradle.properties | cut -d= -f2)" = "$GITHUB_REF_NAME"
       - name: Signing secrets must be set
         run: test -n "$CERTIFICATE_CHAIN" && test -n "$PRIVATE_KEY" && test -n "$PRIVATE_KEY_PASSWORD"
+      - name: Marketplace token must be set
+        if: vars.PUBLISH_TO_MARKETPLACE == 'true'
+        run: |
+          if [ -z "$PUBLISH_TOKEN" ]; then
+            echo "::error::PUBLISH_TOKEN is empty: add it as a repository secret, not as a variable"
+            exit 1
+          fi
       - uses: actions/cache@v6
         with:
           path: .gradle-docker
@@ -46,10 +53,13 @@ jobs:
           docker compose run --rm build ./gradlew --no-daemon -q getChangelog --no-header > release-notes.md
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" build/distributions/*-signed.zip \
-            --title "$GITHUB_REF_NAME" --notes-file release-notes.md --verify-tag $prerelease
+          # On a re-run the release may already exist: refresh its zip instead of failing.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" build/distributions/*-signed.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" build/distributions/*-signed.zip \
+              --title "$GITHUB_REF_NAME" --notes-file release-notes.md --verify-tag $prerelease
+          fi
       - name: Publish to JetBrains Marketplace
         if: vars.PUBLISH_TO_MARKETPLACE == 'true'
-        run: |
-          test -n "$PUBLISH_TOKEN"
-          docker compose run --rm build ./gradlew --no-daemon publishPlugin
+        run: docker compose run --rm build ./gradlew --no-daemon publishPlugin
